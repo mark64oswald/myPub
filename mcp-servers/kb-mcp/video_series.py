@@ -1122,9 +1122,15 @@ def _gather_sources(conn: duckdb.DuckDBPyConnection, e: Episode,
             if len(by_cite) >= MAX_SOURCES + 3:
                 return None
             content, url = _source_text(conn, c)
+            ex = _excerpt(content, terms)
+            sig = re.sub(r"\W+", " ", ex.lower()).strip()[:160]
+            twin = next((r for r in by_cite.values() if sig and
+                         re.sub(r"\W+", " ", r.excerpt.lower()).strip()[:160] == sig), None)
+            if twin is not None:
+                return twin.key          # the same text in another edition or chapter
             if k not in keys:
                 keys[k] = _key(c.label, taken)
-            by_cite[k] = SourceRef(keys[k], c, url, _excerpt(content, terms))
+            by_cite[k] = SourceRef(keys[k], c, url, ex)
         return by_cite[k].key
 
     def fresh_first(cites: Sequence[ks.Citation]) -> list[ks.Citation]:
