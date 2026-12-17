@@ -685,3 +685,10 @@ Generates a Mirth/OIE/BridgeLink channel scaffold importable into the engine's C
 - [docs/concept-graph.md](concept-graph.md) — what's behind decomposition
 - [docs/customization.md](customization.md) — adding a generator, tuning weights, character profiles
 - [docs/mypub-v2-generators.md](mypub-v2-generators.md) — canonical generator specifications
+
+### Video
+
+| Generator | Command | Module | What it produces |
+|---|---|---|---|
+| YouTube Video Series | `/kb-video-series <topic> [--episodes N]` | [`video_series.py`](../mcp-servers/kb-mcp/video_series.py), [`tubelab_link.py`](../mcp-servers/kb-mcp/tubelab_link.py) | Scripts for tubelab, Mark's video workshop. Plans one video or a series in viewing order (prerequisites from REQUIRES, the topic, a hands-on episode from procedures, a head-to-head from CONTRASTS_WITH) and writes one tubelab `episode.yaml` per episode: scenes follow the tubelab format's skeleton, lines are TODO beats for the hosts (duo, debate, solo or walkthrough), and every source is a `kind: mypub` ref. Also a source pack with excerpts, demo steps, a diagram, a brief, title candidates, `series.yaml` for continuity and one writer prompt per episode. Optional vidIQ research (keywords, questions, outliers) shapes titles and briefs. `check_video_series` runs tubelab's rules plus checks for templated or filler dialogue and unresolved sources and writes publish drafts; `handoff_video_series` copies checked episodes into the tubelab repo. Guide: [guides/video-series.md](guides/video-series.md) |
+

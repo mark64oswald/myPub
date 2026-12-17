@@ -4258,6 +4258,133 @@ def generate_guided_conversation(
                          skill_name=skill_name, invocation=invocation)
 
 
+@mcp.tool
+@_release_catalog
+def generate_video_series(
+    topic: str,
+    episodes: int = 1,
+    hosts: Optional[list[str]] = None,
+    profile: Optional[str] = None,
+    channel: Optional[str] = None,
+    topics: Optional[list[str]] = None,
+    audience: Optional[str] = None,
+    target_minutes: Optional[int] = None,
+    research: Optional[Any] = None,
+    tubelab_home: Optional[str] = None,
+    first_number: Optional[int] = None,
+    series_title: Optional[str] = None,
+    package_name: Optional[str] = None,
+    output_root: Optional[str] = None,
+    overwrite: bool = True,
+) -> dict[str, Any]:
+    """Plan a YouTube video or series from the KB, as tubelab episodes ready to be written.
+
+    Writes one tubelab ``episode.yaml`` per episode (tubelab's own script =
+    storyboard = render input format, ``status: draft``) whose scenes follow
+    the tubelab format's skeleton and whose lines are TODO beats naming who
+    says what from which source, plus a source pack with excerpts
+    (``sources.md``), demo steps from KB procedures, a diagram, a tubelab
+    brief, title candidates, ``series.yaml`` (continuity: what each episode
+    covers and calls back to), and one writer prompt per episode for a
+    Claude subagent. Series order: prerequisites (REQUIRES) first, then the
+    topic, a hands-on episode when the KB has procedures, and a head-to-head
+    when it has an alternative (CONTRASTS_WITH). Deterministic.
+
+    Args:
+        topic: What the video or series is about ("event sourcing", "Kafka vs Pulsar").
+        episodes: 1 for a single video, up to 12 for a series.
+        hosts: Host ids in tubelab (default ``["mark", "karen"]``; the first leads).
+        profile: ``duo | debate | solo | walkthrough``; detected when omitted.
+        channel: tubelab channel id (default ``mark-karen``; proposed if tubelab lacks it).
+        topics: KB concepts; found in ``topic`` when omitted.
+        audience: Who it is for.
+        target_minutes: Length per episode (defaults per format: 8, 10 or 12).
+        research: vidIQ results (dict or path to JSON): keywords, questions, outliers.
+        tubelab_home: tubelab repo (default ``$TUBELAB_HOME`` or ~/Developer/projects/tubelab).
+        first_number: First episode number (default: next free in tubelab).
+        series_title: Series name.
+        package_name: Package folder name (default ``video-<topic>``).
+        output_root: Output folder root.
+        overwrite: When False, skip existing files.
+    """
+    import video_series  # pylint: disable=import-outside-toplevel
+
+    try:
+        video_series.detect_profile(topic, 2, 1, profile)
+    except ValueError as e:
+        return {"package_id": -1, "validation_issues": [
+            {"severity": "error", "message": str(e)}], "notes": []}
+    return _run_scaffold(video_series.make_video_series_generator(), topic, output_root,
+                         overwrite, episodes=episodes, hosts=hosts or [], profile=profile,
+                         channel=channel, topics=topics or [], audience=audience,
+                         target_minutes=target_minutes, research=research,
+                         tubelab_home=tubelab_home, first_number=first_number,
+                         series_title=series_title, package_name=package_name)
+
+
+def _package_dir(package: str) -> str:
+    p = Path(package).expanduser()
+    if not p.is_absolute() and not p.exists():
+        p = Path(_resolve_output_root(None)) / package
+    return str(p)
+
+
+@mcp.tool
+@_release_catalog
+def check_video_series(package: str, tubelab_home: Optional[str] = None) -> dict[str, Any]:
+    """Check the episode scripts of a ``generate_video_series`` package.
+
+    Runs tubelab's validation rules that can be checked on text (schema,
+    scene catalog, format skeleton, sets, hosts, sources, S1-S10, Mark's
+    lessons) plus myPub's: TODO lines left, templated or filler dialogue,
+    length against the format's band, overlap between episodes, and
+    ``kind: mypub`` sources that don't resolve in the catalog. Writes
+    ``_check.md``, updates each episode's status in ``series.yaml``
+    (skeleton / written / checked) and writes ``publish.draft.md`` per episode
+    (estimated chapters, description). Read-only on the catalog.
+
+    Args:
+        package: Package folder (absolute, or a name under the output root).
+        tubelab_home: tubelab repo (default from series.yaml, ``$TUBELAB_HOME``, ~/Developer/projects/tubelab).
+    """
+    import video_series  # pylint: disable=import-outside-toplevel
+
+    _bootstrap()
+    return video_series.check_series(_package_dir(package), conn=_CONN, tubelab_home=tubelab_home)
+
+
+@mcp.tool
+@_release_catalog
+def handoff_video_series(
+    package: str,
+    episodes: Optional[list[str]] = None,
+    tubelab_home: Optional[str] = None,
+    overwrite: bool = False,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Copy checked episodes into the tubelab repo for recording and rendering.
+
+    Re-checks first; only episodes with no errors go (``force`` sends the
+    rest too). Writes ``content/episodes/<id>/episode.yaml`` (plus the source
+    pack, demo steps and diagram under ``evidence/``, and the publish draft),
+    ``content/briefs/<id>.md``, and the proposed channel file when tubelab has
+    no channel of that name. Existing files are kept unless ``overwrite``.
+
+    Args:
+        package: Package folder (absolute, or a name under the output root).
+        episodes: Episode ids to hand off (default: all).
+        tubelab_home: tubelab repo.
+        overwrite: Replace files tubelab already has.
+        force: Hand off episodes that still have errors.
+    """
+    import video_series  # pylint: disable=import-outside-toplevel
+
+    _bootstrap()
+    return video_series.handoff_series(_package_dir(package), tubelab_home=tubelab_home,
+                                       episodes=episodes, overwrite=overwrite, force=force,
+                                       conn=_CONN)
+
+
 # ---------------------------------------------------------------------------
 # Entrypoint
 # ---------------------------------------------------------------------------
