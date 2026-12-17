@@ -641,7 +641,11 @@ def _titles(e: Episode) -> list[str]:
     else:
         base = [f"{X} explained: what it is and when you need it", f"What {X} actually does",
                 f"{X} in {e.minutes} minutes, with a real example"]
-    for k in e.keywords[:1]:
+    fits = {"explain": {"what", "explained", "pattern", "example", "architecture", "why", "how"},
+            "hands_on": {"tutorial", "example", "how", "build", "setup", "install", "step"},
+            "versus": {"vs", "versus", "or", "difference", "compare"}}[e.kind]
+    name_words = set(re.findall(r"[a-z0-9]+", " ".join(e.names).lower()))
+    for k in [k for k in e.keywords if fits & (set(re.findall(r"[a-z0-9]+", k.lower())) - name_words)][:1]:
         kt = k[:1].upper() + k[1:]
         if kt.lower() not in (b.lower() for b in base):
             base.insert(0, (kt + ("?" if re.match(r"(what|how|why|when|which|is|can|should|does)\b",

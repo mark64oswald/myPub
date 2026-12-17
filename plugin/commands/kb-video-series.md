@@ -60,7 +60,9 @@ Save the results as one JSON file, `<output_root>/<package>-research.json`
  "outliers": [{"title": "...", "videoId": "...", "views": 0, "channel": "...", "breakoutScore": 0}]}
 ```
 
-Keep the vidIQ field names if that is easier; the generator accepts them.
+vidIQ answers in markdown tables and prose, not JSON: copy the rows into this
+shape yourself. Keep only outliers that are about the topic. Note in `notes`
+what the numbers say (e.g. only the seed term has measurable volume).
 
 ## Step 2 — Plan (deterministic)
 
