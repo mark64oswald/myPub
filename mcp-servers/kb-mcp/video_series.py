@@ -200,6 +200,22 @@ _CUE_RE = re.compile(r"\b(for example|for instance|e\.g\.|consider|suppose|imagi
                      r"in practice|the problem|because)\b", re.IGNORECASE)
 
 
+_SYMBOLS = set("(){}[]=_:;<>/\\|@#$%^*`~+")
+_FURNITURE_RE = re.compile(r"^(figure|fig\.|table|listing|example)\s+\d", re.IGNORECASE)
+
+
+def _prose(sentence: str) -> bool:
+    """False for code that leaked into chapter text and for figure captions."""
+    t = sentence.strip()
+    chars = [c for c in t if not c.isspace()]
+    if len(chars) < 15 or _FURNITURE_RE.match(t):
+        return False
+    if sum(c in _SYMBOLS for c in chars) / len(chars) > 0.06:
+        return False
+    # Tokenised code: "uow . AbstractUnitOfWork , x" (punctuation with spaces on both sides).
+    return len(re.findall(r"\s[.,:]\s", t)) < 3
+
+
 def _excerpt(content: Optional[str], terms: Sequence[str], limit: int = EXCERPT_CHARS,
              passages: int = 2) -> str:
     """The passages of a source that say the most about the terms.
@@ -212,7 +228,9 @@ def _excerpt(content: Optional[str], terms: Sequence[str], limit: int = EXCERPT_
     text = " ".join((content or "").split())
     if not text:
         return ""
-    sents = [x for x in _SENT_RE.split(text) if x.strip()]
+    sents = [x for x in _SENT_RE.split(text) if x.strip() and _prose(x)]
+    if not sents:
+        return ""
     pats = [re.compile(r"\b" + re.escape(t.lower()).replace(r"\ ", r"[\s-]+") + r"\b")
             for t in terms if t and t.strip()]
 
@@ -1076,20 +1094,24 @@ def _assign_procedures(eps: Sequence[Episode]) -> None:
         elif e.kind == "explain":
             e.procs = [p for p in e.focus.procedures if p.procedure_id not in used][:2]
         else:
+            # Only a procedure that names one of the sides belongs in a head-to-head.
             e.procs = [q for t in (e.focus, e.other) if t
-                       for q in [p for p in t.procedures if p.procedure_id not in used][:1]]
+                       for q in [p for p in t.procedures if p.procedure_id not in used
+                                 and t.name.lower() in p.name.lower()][:1]]
         used.update(p.procedure_id for p in e.procs)
 
 
 def _gather_sources(conn: duckdb.DuckDBPyConnection, e: Episode,
-                    used: Optional[set[tuple[str, int]]] = None
+                    used: Optional[set[tuple[str, int]]] = None,
+                    keys: Optional[dict[tuple[str, int], str]] = None,
                     ) -> tuple[dict[str, Optional[str]], dict[int, str]]:
     """Source refs for the episode, and which key backs which beat. Returns (beat -> key,
     procedure_id -> key). Sources an earlier episode already used go to the back of the
     queue, so each episode reads from its own material where the KB has enough; the
     hands-on episode leads with the sources behind its procedures."""
     used = used if used is not None else set()
-    taken: set[str] = set()
+    keys = keys if keys is not None else {}         # series-wide: one key per source
+    taken: set[str] = set(keys.values())
     by_cite: dict[tuple[str, int], SourceRef] = {}
 
     def add(c: Optional[ks.Citation], terms: Sequence[str]) -> Optional[str]:
@@ -1100,7 +1122,9 @@ def _gather_sources(conn: duckdb.DuckDBPyConnection, e: Episode,
             if len(by_cite) >= MAX_SOURCES + 3:
                 return None
             content, url = _source_text(conn, c)
-            by_cite[k] = SourceRef(_key(c.label, taken), c, url, _excerpt(content, terms))
+            if k not in keys:
+                keys[k] = _key(c.label, taken)
+            by_cite[k] = SourceRef(keys[k], c, url, _excerpt(content, terms))
         return by_cite[k].key
 
     def fresh_first(cites: Sequence[ks.Citation]) -> list[ks.Citation]:
@@ -1113,11 +1137,13 @@ def _gather_sources(conn: duckdb.DuckDBPyConnection, e: Episode,
         for p in e.procs:
             if p.source and (key := add(p.source, terms + [p.name])):
                 pkeys[p.procedure_id] = key
-    focus_srcs = [k for k in (add(c, terms) for c in fresh_first(e.focus.sources)[:MAX_SOURCES]) if k]
+    # A versus splits its sources between the sides instead of re-reading the explainer's.
+    n_focus = 3 if e.kind == "versus" else MAX_SOURCES
+    focus_srcs = [k for k in (add(c, terms) for c in fresh_first(e.focus.sources)[:n_focus]) if k]
     beat["core"] = focus_srcs[0] if focus_srcs else None
     beat["why"] = focus_srcs[1] if len(focus_srcs) > 1 else beat["core"]
     if e.other:
-        other = [k for k in (add(c, [e.other.name]) for c in fresh_first(e.other.sources)[:3]) if k]
+        other = [k for k in (add(c, [e.other.name, e.focus.name]) for c in fresh_first(e.other.sources)[:4]) if k]
         beat["other"] = other[0] if other else None
     if e.alternatives:
         alt = e.alternatives[0]
@@ -1145,8 +1171,9 @@ class SeriesPlanner:
         problems: dict[str, list[dict[str, str]]] = {}
         earlier: list[dict] = []
         used_sources: set[tuple[str, int]] = set()
+        source_keys: dict[tuple[str, int], str] = {}
         for i, e in enumerate(s.episodes):
-            beat, pkeys = _gather_sources(conn, e, used_sources)
+            beat, pkeys = _gather_sources(conn, e, used_sources, source_keys)
             nxt = s.episodes[i + 1].title if i + 1 < len(s.episodes) else None
             build_scenes(e, s.model, sets, i, beat, nxt)
             ep = episode_yaml(e, s)

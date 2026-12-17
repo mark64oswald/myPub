@@ -382,3 +382,22 @@ def test_check_warns_when_written_demos_have_no_recordings(catalog, corpus, tmp_
     assert [p.severity for p in probs if p.rule == "recordings"] == ["warning"]
     ep["recordings"] = {"run": {"command": "python run.py"}}
     assert "recordings" not in {p.rule for p in tl.check_episode(ep, model, folder_name=eid)}
+
+
+def test_excerpt_skips_code_and_figure_captions():
+    code = "def handle ( cmd : commands . CreateBatch , uow : unit_of_work . AbstractUnitOfWork ) : pass. "
+    prose = "Event sourcing keeps every change, for example each order event, as the record. "
+    out = vs._excerpt("Figure 4.11 Event sourcing flow. " + code * 3 + prose, ["event sourcing"])
+    assert "AbstractUnitOfWork" not in out and "Figure 4.11" not in out
+    assert "keeps every change" in out
+
+
+def test_source_keys_are_stable_across_a_series(catalog, corpus, tmp_path, tubelab):
+    _, report, _ = _run(catalog, tmp_path, "event sourcing", episodes=3, profile="walkthrough",
+                        tubelab_home=str(tubelab))
+    pkg = Path(report.output_root) / report.package_name
+    seen: dict[str, str] = {}
+    for e in yaml.safe_load((pkg / "series.yaml").read_text())["episodes"]:
+        ep = yaml.safe_load((pkg / "episodes" / e["id"] / "episode.yaml").read_text())
+        for key, src in ep["sources"].items():
+            assert seen.setdefault(key, src["ref"]) == src["ref"], key
