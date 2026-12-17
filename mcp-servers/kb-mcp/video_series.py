@@ -68,7 +68,7 @@ KIND_FORMAT = {"explain": "how_it_works", "hands_on": "setup_guide", "versus": "
 DEFAULT_MINUTES = {"how_it_works": 8, "setup_guide": 12, "versus": 10}
 DEFAULT_CHANNEL = "mark-karen"
 DEFAULT_HOSTS = ("mark", "karen")
-EXCERPT_CHARS = 700
+EXCERPT_CHARS = 600                 # per passage; two passages a source
 MAX_SOURCES = 6
 
 # Personas for the photoreal avatars when tubelab has no channel for them yet.
@@ -142,6 +142,7 @@ class Episode:
     covers: list[str] = field(default_factory=list)
     callbacks: list[tuple[str, str]] = field(default_factory=list)   # (concept, earlier episode id)
     minutes: int = 8
+    procs: list[Any] = field(default_factory=list)     # procedures this episode demonstrates
 
     @property
     def names(self) -> list[str]:
@@ -192,21 +193,54 @@ def detect_profile(topic: str, n_hosts: int, n_topics: int, hint: Optional[str] 
     return "duo"
 
 
-def _excerpt(content: Optional[str], terms: Sequence[str], limit: int = EXCERPT_CHARS) -> str:
-    """A window of the text around the first mention of a term, else its start."""
+_SENT_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9\"'(])")
+# Words that mark a passage worth more than a chapter opening: examples, trade-offs.
+_CUE_RE = re.compile(r"\b(for example|for instance|e\.g\.|consider|suppose|imagine|instead of|"
+                     r"unlike|trade-?offs?|downside|drawback|benefit|advantage|cost|"
+                     r"in practice|the problem|because)\b", re.IGNORECASE)
+
+
+def _excerpt(content: Optional[str], terms: Sequence[str], limit: int = EXCERPT_CHARS,
+             passages: int = 2) -> str:
+    """The passages of a source that say the most about the terms.
+
+    Sentences are grouped into windows of up to ``limit`` characters; each window is
+    scored by mentions of the terms plus cues for examples and trade-offs, and the best
+    ``passages`` non-overlapping windows are kept in reading order. Windows start and
+    end on sentence boundaries, so an excerpt never stops mid-sentence (a single
+    sentence longer than the limit is cut at a word)."""
     text = " ".join((content or "").split())
     if not text:
         return ""
-    low = text.lower()
-    pos = min((p for t in terms if t and (p := low.find(t.lower())) >= 0), default=-1)
-    start = max(0, pos - limit // 3) if pos >= 0 else 0
-    if start:
-        nxt = text.find(". ", start)
-        start = nxt + 2 if 0 <= nxt < start + 200 else start
-    out = text[start: start + limit]
-    if start + limit < len(text):
-        out = out[: out.rfind(" ")] + " …"
-    return ("… " if start else "") + out
+    sents = [x for x in _SENT_RE.split(text) if x.strip()]
+    pats = [re.compile(r"\b" + re.escape(t.lower()).replace(r"\ ", r"[\s-]+") + r"\b")
+            for t in terms if t and t.strip()]
+
+    def score(chunk: str) -> float:
+        low = chunk.lower()
+        return 2.0 * sum(len(p.findall(low)) for p in pats) + len(_CUE_RE.findall(chunk))
+
+    wins: list[tuple[float, int, int]] = []       # (score, first sentence, end sentence)
+    for i in range(len(sents)):
+        n, j = 0, i
+        while j < len(sents) and (n == 0 or n + len(sents[j]) + 1 <= limit):
+            n += len(sents[j]) + 1
+            j += 1
+        sc = score(" ".join(sents[i:j]))
+        wins.append((sc - (0.5 if i == 0 else 0.0), i, j))   # a chapter's opening is rarely the point
+    chosen: list[tuple[int, int]] = []
+    for sc, i, j in sorted(wins, key=lambda w: (-w[0], w[1])):
+        if len(chosen) >= passages or (chosen and sc <= 0):
+            break
+        if all(j <= a or i >= b for a, b in chosen):
+            chosen.append((i, j))
+    out = []
+    for i, j in sorted(chosen):
+        chunk = " ".join(sents[i:j])
+        if len(chunk) > limit:
+            chunk = chunk[:limit].rsplit(" ", 1)[0] + " …"
+        out.append(("… " if i else "") + chunk + (" …" if j < len(sents) and not chunk.endswith("…") else ""))
+    return "\n>\n> ".join(out)
 
 
 def _source_text(conn: duckdb.DuckDBPyConnection, c: ks.Citation) -> tuple[Optional[str], Optional[str]]:
@@ -387,6 +421,13 @@ def plan_series(conn: duckdb.DuckDBPyConnection, resolver: Any, topic: str, *,
     prereqs, gated = gc.prerequisites(conn, [t.concept_id for t in tms], limit=max(2, episodes))
     if gated:
         notes.append(f"topic gate dropped {gated} off-topic prerequisite(s)")
+    pre_names = {p.name.lower() for p in prereqs}
+    both = [a.name for a in alts if a.name.lower() in pre_names]
+    if both:
+        # A concept can't be both what you need first and what you could use instead.
+        alts = [a for a in alts if a.name.lower() not in pre_names]
+        notes.append("listed as both prerequisite and alternative, kept as prerequisite only: "
+                     + ", ".join(both))
 
     def alt_material() -> Optional[ks.TopicMaterial]:
         for a in alts:
@@ -461,7 +502,7 @@ def build_scenes(e: Episode, model: tl.TubelabModel, sets: dict[str, Any], i: in
 
     what = ks.first_sentence(e.focus.description, 160) or f"what {X} is"
     alt = e.alternatives[0].name if e.alternatives else None
-    procs = e.focus.procedures[:3]
+    procs = list(e.procs)
     sc: list[Scene] = []
     nxt = f"; then tease the next episode, {next_title!r}" if next_title else ""
     intro = ("introduce both hosts by name in one line, then the outline in one sentence "
@@ -562,7 +603,7 @@ def build_scenes(e: Episode, model: tl.TubelabModel, sets: dict[str, Any], i: in
                          ("co", "say back what it buys you, in the viewer's words", None)]))
         for k, p in enumerate(procs[:2]):
             sc.append(Scene("demo", V("demo", ["live", "code"], k), pick("screen"),
-                            f"Run for real: {p.name} (demo-steps.md)",
+                            f"Run for real: {p.name} (demo-steps.md); record the commands under recordings:",
                             [("lead", f"show it: {p.name}", src.get(f"proc{k}")),
                              ("co", "what to notice in the result", None),
                              ("lead", "the detail that makes it work", src.get(f"proc{k}"))],
@@ -629,6 +670,9 @@ def episode_yaml(e: Episode, s: Series) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+_STOP = {"the", "a", "an", "of", "and", "or", "to", "in", "on", "for", "with", "model", "pattern"}
+
+
 def _titles(e: Episode) -> list[str]:
     X = e.focus.name
     if e.kind == "versus":
@@ -645,7 +689,20 @@ def _titles(e: Episode) -> list[str]:
             "hands_on": {"tutorial", "example", "how", "build", "setup", "install", "step"},
             "versus": {"vs", "versus", "or", "difference", "compare"}}[e.kind]
     name_words = set(re.findall(r"[a-z0-9]+", " ".join(e.names).lower()))
-    for k in [k for k in e.keywords if fits & (set(re.findall(r"[a-z0-9]+", k.lower())) - name_words)][:1]:
+    focus_words = set(re.findall(r"[a-z0-9]+", X.lower()))
+    other_words = (set(re.findall(r"[a-z0-9]+", e.other.name.lower())) - focus_words - _STOP
+                   if e.other else set())
+
+    def usable(k: str) -> bool:
+        words = set(re.findall(r"[a-z0-9]+", k.lower()))
+        if not fits & (words - name_words):
+            return False
+        if e.kind == "versus":
+            # The keyword has to promise this comparison, not another one.
+            return bool(other_words) and other_words <= words
+        # Outside a versus, a keyword comparing against something else promises the wrong video.
+        return not ({"vs", "versus"} & words)
+    for k in [k for k in e.keywords if usable(k)][:1]:
         kt = k[:1].upper() + k[1:]
         if kt.lower() not in (b.lower() for b in base):
             base.insert(0, (kt + ("?" if re.match(r"(what|how|why|when|which|is|can|should|does)\b",
@@ -686,11 +743,36 @@ def render_sources_md(e: Episode, s: Series) -> str:
     return "\n".join(L)
 
 
+def _format_steps(raw: Optional[str]) -> str:
+    """A procedure's steps as a numbered list. Steps are stored as a JSON list of
+    ``{"n", "action", "command"?, "notes"?}``; plain text passes through."""
+    if not raw or not raw.strip():
+        return "_No steps recorded._"
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, TypeError):
+        return raw.strip()
+    if not isinstance(parsed, list):
+        return raw.strip()
+    out: list[str] = []
+    for k, st in enumerate(parsed, 1):
+        if not isinstance(st, dict):
+            out.append(f"{k}. {' '.join(str(st).split())}")
+            continue
+        action = " ".join(str(st.get("action") or "").split())
+        out.append(f"{k}. {action or '(no description)'}")
+        if st.get("command"):
+            out += ["", "   ```", *("   " + ln for ln in str(st["command"]).strip().splitlines()), "   ```"]
+        if st.get("notes"):
+            out.append(f"   _{' '.join(str(st['notes']).split())}_")
+    return "\n".join(out) if out else raw.strip()
+
+
 def render_demo_steps(e: Episode, keymap: dict[int, str]) -> str:
     L = [f"# Demo steps: {e.id}", "",
          "Procedures the KB links to the topic. Run them for real on screen (tubelab lesson: real "
          "screen captures, real data); put the commands under `recordings:` in episode.yaml.", ""]
-    procs = list(e.focus.procedures) + (list(e.other.procedures) if e.other else [])
+    procs = list(e.procs)
     if not procs:
         L.append("_The KB has no procedures for this topic; the demo scenes need a small example "
                  "written for the episode._")
@@ -701,7 +783,7 @@ def render_demo_steps(e: Episode, keymap: dict[int, str]) -> str:
             L += [f"Source: {p.source.label}" + (f" (`{key}`)" if key else ""), ""]
         if p.preconditions:
             L += [f"**Before you start:** {p.preconditions.strip()}", ""]
-        L += [p.steps.strip(), ""]
+        L += [_format_steps(p.steps), ""]
         if p.failure_modes:
             L += [f"**What goes wrong:** {p.failure_modes.strip()}", ""]
     return "\n".join(L) + "\n"
@@ -713,9 +795,21 @@ def render_diagram(e: Episode) -> str:
     L = ["flowchart LR"]
     for t in [e.focus] + ([e.other] if e.other else []):
         L.append(f'  {nid(t.name)}["{t.name}"]')
-        for rel, name, _c in t.related[:8]:
+        edges: dict[str, list[str]] = {}
+        names: dict[str, str] = {}
+        for rel, name, _c in t.related:
+            if name.lower() == t.name.lower():
+                continue
+            k = name.lower()
+            if k not in edges and len(edges) >= 8:
+                continue
+            names.setdefault(k, name)
             label = rel.lower().replace("_", " ")
-            L.append(f'  {nid(t.name)} -- "{label}" --> {nid(name)}["{name}"]')
+            if label not in edges.setdefault(k, []):
+                edges[k].append(label)
+        for k, labels in edges.items():
+            name = names[k]
+            L.append(f'  {nid(t.name)} -- "{" / ".join(labels)}" --> {nid(name)}["{name}"]')
     return "\n".join(L) + "\n"
 
 
@@ -789,9 +883,13 @@ record a voice take per line and render it, so the YAML structure matters.
 
 Replace every `say: "TODO <role>: <beat>"` with the line itself. The beat says what
 the line must do. You may add or drop lines inside a scene, swap who speaks, and add
-`view:` (wide, talk, solo, close, front, keys; `over` and `screen` only once the scene's
-visual is a browser, terminal, code or agent; `solo` on the whiteboard; `close` on
-whiteboard, desk or room). Leave `pose:` out unless the channel lists it. Keep each scene's `type`, `variant`, `set`, `part` and
+`view:` (wide, talk, solo, close, front, keys). The check refuses a view on the wrong set:
+
+- `solo`: whiteboard only.
+- `close`: whiteboard, desk or room (not screen).
+- `over` and `screen`: only once the scene's visual is a browser, terminal, code or agent.
+
+Leave `pose:` out unless the channel lists it. Keep each scene's `type`, `variant`, `set`, `part` and
 `visual`; keep `parts:` and the `sources:` keys. Fill `novelty_note` (replace its
 TODO) and improve `packaging.titles` (up to 3, under 100 characters, no episode
 numbers) and `packaging.thumbnail`.
@@ -806,7 +904,9 @@ Roles in this episode ({e.profile}): {roles}
 
 - Every factual claim comes from sources.md. If the pack doesn't support a claim,
   leave it out rather than invent it.
-- Any line with a number carries `source: <key>` from `sources:`.
+- Any line with a number carries `source: <key>` from `sources:`. That includes
+  number words ("six months later", "half", "two services"): reword everyday
+  figures ("long after it ships", "a couple of services") or source them.
 - Paraphrase; never put more than one sentence of a book in a line.
 - Keep the source key on a line when its claim comes from that source.
 
@@ -823,7 +923,13 @@ Roles in this episode ({e.profile}): {roles}
   the words; no hype words (game-changer, insane, mind-blowing, revolutionary,
   unleash); something new in `novelty_note`.
 - No filler reactions ("Great question!", "Exactly!", "Interesting."): every line
-  adds something. Don't open lines the same way over and over.
+  adds something. Don't open lines the same way over and over (watch "So..."
+  say-backs), and give the co-host challenges and points of their own, not only
+  questions.
+- Demo scenes: write what the viewer will see, then add a `recordings:` entry per
+  demo (`name: {{command: "...", show: "..."}}`, as in demo-steps.md) for the
+  commands that produce it. The lines are checked against the real recording
+  before rendering.
 
 Mark's lessons from earlier cuts{carried}:
 {lesson_md}
@@ -925,6 +1031,7 @@ class SeriesDecomposer:
         s = Series(topic=topic, name=name, profile=profile, hosts=hosts, channel_id=channel_id,
                    channel=channel, channel_is_new=is_new, model=model, episodes=eps,
                    research=research, audience=kw.get("audience"), notes=notes)
+        _assign_procedures(eps)
         formats_ok = set((channel.get("channel") or {}).get("formats") or model.formats)
         first = int(kw.get("first_number") or tl.next_episode_number(model))
         covered: dict[str, str] = {}
@@ -955,9 +1062,33 @@ class SeriesDecomposer:
         return s
 
 
-def _gather_sources(conn: duckdb.DuckDBPyConnection, e: Episode) -> tuple[dict[str, Optional[str]], dict[int, str]]:
+def _assign_procedures(eps: Sequence[Episode]) -> None:
+    """Share a concept's procedures out so episodes don't repeat the same demos.
+
+    A hands-on episode gets the first three (the setup path). An explainer on the same
+    concept gets the next two, or none when the hands-on episode used them all (its demo
+    scene then asks for a small example of its own). A versus gets one procedure per side
+    that no other episode uses, for its on-screen round."""
+    used: set[int] = set()
+    for e in sorted(eps, key=lambda e: {"hands_on": 0, "explain": 1, "versus": 2}[e.kind]):
+        if e.kind == "hands_on":
+            e.procs = list(e.focus.procedures[:3])
+        elif e.kind == "explain":
+            e.procs = [p for p in e.focus.procedures if p.procedure_id not in used][:2]
+        else:
+            e.procs = [q for t in (e.focus, e.other) if t
+                       for q in [p for p in t.procedures if p.procedure_id not in used][:1]]
+        used.update(p.procedure_id for p in e.procs)
+
+
+def _gather_sources(conn: duckdb.DuckDBPyConnection, e: Episode,
+                    used: Optional[set[tuple[str, int]]] = None
+                    ) -> tuple[dict[str, Optional[str]], dict[int, str]]:
     """Source refs for the episode, and which key backs which beat. Returns (beat -> key,
-    procedure_id -> key)."""
+    procedure_id -> key). Sources an earlier episode already used go to the back of the
+    queue, so each episode reads from its own material where the KB has enough; the
+    hands-on episode leads with the sources behind its procedures."""
+    used = used if used is not None else set()
     taken: set[str] = set()
     by_cite: dict[tuple[str, int], SourceRef] = {}
 
@@ -972,25 +1103,33 @@ def _gather_sources(conn: duckdb.DuckDBPyConnection, e: Episode) -> tuple[dict[s
             by_cite[k] = SourceRef(_key(c.label, taken), c, url, _excerpt(content, terms))
         return by_cite[k].key
 
+    def fresh_first(cites: Sequence[ks.Citation]) -> list[ks.Citation]:
+        return sorted(cites, key=lambda c: (c.source_type, c.source_id) in used)
+
     beat: dict[str, Optional[str]] = {}
     terms = e.names
-    focus_srcs = [add(c, terms) for c in e.focus.sources[:MAX_SOURCES]]
+    pkeys: dict[int, str] = {}
+    if e.kind == "hands_on":
+        for p in e.procs:
+            if p.source and (key := add(p.source, terms + [p.name])):
+                pkeys[p.procedure_id] = key
+    focus_srcs = [k for k in (add(c, terms) for c in fresh_first(e.focus.sources)[:MAX_SOURCES]) if k]
     beat["core"] = focus_srcs[0] if focus_srcs else None
     beat["why"] = focus_srcs[1] if len(focus_srcs) > 1 else beat["core"]
     if e.other:
-        other = [add(c, [e.other.name]) for c in e.other.sources[:3]]
+        other = [k for k in (add(c, [e.other.name]) for c in fresh_first(e.other.sources)[:3]) if k]
         beat["other"] = other[0] if other else None
     if e.alternatives:
         alt = e.alternatives[0]
         cite = gc._first_source(conn, alt.concept_id)
         beat["alt"] = add(cite, [alt.name, e.focus.name])
-    pkeys: dict[int, str] = {}
-    for k, p in enumerate(e.focus.procedures[:3]):
-        key = add(p.source, terms + [p.name]) if p.source else None
+    for k, p in enumerate(e.procs):
+        key = pkeys.get(p.procedure_id) or (add(p.source, terms + [p.name]) if p.source else None)
         beat[f"proc{k}"] = key or beat["core"]
         if key:
             pkeys[p.procedure_id] = key
     e.sources = list(by_cite.values())
+    used.update(by_cite)
     return beat, pkeys
 
 
@@ -1005,8 +1144,9 @@ class SeriesPlanner:
         files: list[tuple[str, str, str, str]] = []
         problems: dict[str, list[dict[str, str]]] = {}
         earlier: list[dict] = []
+        used_sources: set[tuple[str, int]] = set()
         for i, e in enumerate(s.episodes):
-            beat, pkeys = _gather_sources(conn, e)
+            beat, pkeys = _gather_sources(conn, e, used_sources)
             nxt = s.episodes[i + 1].title if i + 1 < len(s.episodes) else None
             build_scenes(e, s.model, sets, i, beat, nxt)
             ep = episode_yaml(e, s)
@@ -1032,7 +1172,7 @@ class SeriesPlanner:
                           "focus": e.names, "keywords": e.keywords},
                 sources=[(r.cite.source_type, r.cite.source_id, 1.0, 1.0, None) for r in e.sources]
                 + [("concept", e.focus.concept_id, 1.0, 1.0, None)]
-                + [("procedure", p.procedure_id, 1.0, 1.0, None) for p in e.focus.procedures[:3]]))
+                + [("procedure", p.procedure_id, 1.0, 1.0, None) for p in e.procs]))
         manifest = {
             "series": s.name, "topic": s.topic, "profile": s.profile, "hosts": s.hosts,
             "channel": s.channel_id, "channel_is_new": s.channel_is_new,
@@ -1053,7 +1193,8 @@ class SeriesPlanner:
                         f"- {e.kind} ({e.format}, {e.profile}, ~{e.minutes} min) on "
                         + " vs ".join(f"**{n}**" for n in e.names),
                         f"- Parts: {' / '.join(e.parts)}",
-                        f"- Sources: {len(e.sources)}; procedures: {len(e.focus.procedures)}",
+                        f"- Sources: {len(e.sources)}; demos from procedures: "
+                        + (", ".join(p.name for p in e.procs) or "none"),
                         "- Calls back to: " + (", ".join(f"{c} ({eid})" for c, eid in e.callbacks) or "nothing"),
                         ""]
         plan_md += ["## Notes", ""] + [f"- {n}" for n in s.notes] + [""]

@@ -304,3 +304,81 @@ def test_normalize_research_accepts_loose_shapes(tmp_path):
     r = vs.normalize_research(str(p))
     assert [k["keyword"] for k in r["keywords"]] == ["c d", "a b"] or len(r["keywords"]) == 2
     assert r["questions"] == ["what is x"] and r["titles"] == ["T"]
+
+
+# --- fixes from the first real-catalog trial (2026-12-17) --------------------
+
+def _tm(cid, name, procs=(), related=()):
+    import kb_scaffold as ks
+    return ks.TopicMaterial(cid, name, "Pattern", f"{name} description.", list(related),
+                            [ks.Procedure(i, f"{name} proc {i}", None, "[]", None, None) for i in procs])
+
+
+def test_versus_title_keyword_must_name_the_other_side():
+    e = vs.Episode("versus", _tm(1, "Event Sourcing"), _tm(2, "CRUD Model"))
+    e.minutes = 10
+    e.keywords = ["event sourcing vs event driven", "event sourcing vs crud"]
+    titles = vs._titles(e)
+    assert titles[0] == "Event sourcing vs crud"
+    assert not any("event driven" in t.lower() for t in titles)
+    e.keywords = ["event sourcing vs event driven"]
+    assert all("event driven" not in t.lower() for t in vs._titles(e))
+    x = vs.Episode("explain", _tm(1, "Event Sourcing"))
+    x.minutes = 8
+    x.keywords = ["event sourcing vs event driven"]
+    assert all(" vs " not in t.lower() for t in vs._titles(x))
+
+
+def test_demo_steps_are_numbered_not_json():
+    raw = json.dumps([{"n": 1, "action": "Create the  table", "command": "CREATE TABLE t (id INT);"},
+                      {"n": 2, "action": "Turn on CDC", "notes": "needs admin"}])
+    out = vs._format_steps(raw)
+    assert out.startswith("1. Create the table")
+    assert "CREATE TABLE t (id INT);" in out and "2. Turn on CDC" in out and "_needs admin_" in out
+    assert "{" not in out.replace("(id INT)", "")
+    assert vs._format_steps("Just do it.") == "Just do it."
+
+
+def test_procedures_are_shared_out_across_episodes():
+    focus = _tm(1, "Event Sourcing", procs=range(1, 7))
+    eps = [vs.Episode("explain", focus), vs.Episode("hands_on", focus),
+           vs.Episode("versus", focus, _tm(2, "CRUD Model", procs=[9]))]
+    vs._assign_procedures(eps)
+    ids = [[p.procedure_id for p in e.procs] for e in eps]
+    assert ids == [[4, 5], [1, 2, 3], [6, 9]]
+    small = _tm(3, "Snapshots", procs=[1, 2])
+    a, b = vs.Episode("explain", small), vs.Episode("hands_on", small)
+    vs._assign_procedures([a, b])
+    assert a.procs == [] and len(b.procs) == 2
+
+
+def test_excerpt_picks_the_passage_that_matters_and_ends_on_a_sentence():
+    opening = "This chapter covers many topics. " * 6
+    body = ("Event sourcing stores every change as an event. For example, an order is created, "
+            "an item is added, and the order ships; replaying event sourcing events rebuilds it. ")
+    filler = "Unrelated material about deployment pipelines goes here. " * 20
+    out = vs._excerpt(opening + filler + body + filler, ["event sourcing"], limit=300, passages=1)
+    assert "For example" in out
+    assert "This chapter covers" not in out
+    assert out.rstrip(" …").endswith((".", "!", "?"))
+
+
+def test_diagram_merges_edges_to_the_same_concept():
+    t = _tm(1, "Event Sourcing", related=[("CITES", "Domain Event", 1.0), ("REQUIRES", "Domain Event", 1.0),
+                                         ("IMPLEMENTS", "Domain Event", 1.0), ("USES", "Snapshot", 1.0)])
+    d = vs.render_diagram(vs.Episode("explain", t))
+    assert d.count("--> Domain_Event") == 1
+    assert '"cites / requires / implements"' in d
+
+
+def test_check_warns_when_written_demos_have_no_recordings(catalog, corpus, tmp_path, tubelab):
+    _, report, _ = _run(catalog, tmp_path, "event sourcing", tubelab_home=str(tubelab))
+    pkg = Path(report.output_root) / report.package_name
+    eid = yaml.safe_load((pkg / "series.yaml").read_text())["episodes"][0]["id"]
+    ep = _fill(yaml.safe_load((pkg / "episodes" / eid / "episode.yaml").read_text()))
+    assert any(sc["type"] == "demo" for sc in ep["scenes"])
+    model = tl.load_model(str(tubelab))
+    probs = tl.check_episode(ep, model, folder_name=eid)
+    assert [p.severity for p in probs if p.rule == "recordings"] == ["warning"]
+    ep["recordings"] = {"run": {"command": "python run.py"}}
+    assert "recordings" not in {p.rule for p in tl.check_episode(ep, model, folder_name=eid)}

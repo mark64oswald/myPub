@@ -105,6 +105,7 @@ behind, on top of tubelab's own rules:
 | `todo` | a beat that was never written |
 | `filler` | "Great question!", "Exactly!": lines that add nothing |
 | `templated` | over 20% of lines opening the same way; a line said twice |
+| `recordings` | written demo scenes with no `recordings:` yet (the lines describe output nobody has produced) |
 | `S9` | over 10% of 5-word phrases shared with an earlier episode |
 | `source` | a `kind: mypub` ref that isn't in the catalog |
 | `length` | speech outside the format's time band |

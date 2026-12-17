@@ -329,6 +329,12 @@ def check_episode(ep: dict, model: TubelabModel, *, channel: Optional[dict] = No
                                f"about {secs:.0f}s of speech; {ep['format']} runs {lo}-{hi}s"))
     if not str(ep.get("novelty_note", "")).strip():
         flag("S10", "novelty_note is empty")
+    demos = sum(1 for s in ep["scenes"] if s.get("type") == "demo")
+    if demos and lines and len(lines) == len(all_lines(ep)) and not ep.get("recordings"):
+        # A written demo describes output nobody has produced yet.
+        out.append(Problem("warning", "recordings",
+                           f"{demos} demo scene(s) but no recordings: add the commands under "
+                           "`recordings:` and check the demo lines against the real output"))
 
     # Templated dialogue: the same opener over and over, or a line said twice.
     openers: dict[str, int] = {}
